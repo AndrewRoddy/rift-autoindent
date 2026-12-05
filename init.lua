@@ -21,34 +21,36 @@
 --
 -- `o`/`O` run rift's built-in and then type the indent, so the insert stays
 -- one undo step.
-local M = {}
-local MODULE = ...
-
-local defaults = {
-  enter = true,   -- map Enter in Insert mode
-  o = true,       -- map `o` and `O`
-  I = true,       -- map `I` and `gI`
-  smart = true,   -- one level deeper after an opening bracket; false: keep the indent
+local M = {
+  name = "rift-autoindent",
+  version = "0.2.0",
+  api_level = 1,
+  options = {
+    enter = { type = "boolean", default = true, desc = "Map Enter in Insert mode" },
+    o = { type = "boolean", default = true, desc = "Map `o` and `O`" },
+    I = { type = "boolean", default = true, desc = "Map `I` and `gI`" },
+    smart = { type = "boolean", default = true, desc = "One level deeper after an opening bracket" },
+  },
 }
-local opts = {}
-for k, v in pairs(defaults) do opts[k] = v end
+
+local opts = { smart = true }
 
 -- Helpers -------------------------------------------------------------------
 
 local function current_line()
-  local row = rift.get_cursor()
-  return rift.get_lines(row, row)[1] or ""
+  return rift.buf():line(rift.win():cursor().row)
 end
 
--- Keymaps run the command through `:lua`: rift refreshes what plugins read
--- (cursor, lines, mode) right before `:lua`, but not before a mapped
--- `editor:run:Command`, which would see the cursor from before the last
--- motion. _rift_commands is rift's table of registered plugin commands.
-local function map(mode, keys, name)
-  rift.map(mode, keys, string.format("editor:run:lua _rift_commands[%q].fn({})", name))
+-- Type text as if from the keyboard, so it joins the Insert-mode undo step.
+local function type_text(text)
+  for _, code in utf8.codes(text) do
+    rift.action.run("editor:insert", { utf8.char(code) })
+  end
 end
 
-local function chars(s) return utf8.len(s) or #s end
+local function filetype()
+  return rift.buf():info().filetype
+end
 
 -- Indentation ---------------------------------------------------------------
 
@@ -60,13 +62,14 @@ local CLOSER = { ["{"] = "}", ["("] = ")", ["["] = "]" }
 local function unit(indent)
   if indent:find("\t") then return "\t" end
   local step
-  for _, l in ipairs(rift.get_lines(1, math.min(rift.get_line_count(), 500))) do
+  local buf = rift.buf()
+  for _, l in ipairs(buf:lines(1, math.min(buf:info().line_count, 500))) do
     local sp = l:match("^( +)%S")
     if sp and (not step or #sp < step) then step = #sp end
   end
   if step then return string.rep(" ", step) end
-  if rift.get_expand_tabs() == false then return "\t" end
-  return string.rep(" ", rift.get_tab_width() or 4)
+  if buf:opt("expandtabs") == false then return "\t" end
+  return string.rep(" ", buf:opt("tabwidth") or 4)
 end
 
 -- Does `text` (a line, or the part before the cursor) open a block?
@@ -74,7 +77,7 @@ local function opens(text)
   if not opts.smart then return false end
   local t = text:gsub("%s+$", "")
   if t:match("[{(%[]$") then return true end
-  local ft = rift.get_filetype()
+  local ft = filetype()
   if ft == "python" then return t:match(":$") ~= nil end
   if ft == "lua" then
     local word = t:match("([%a_]+)$")
@@ -89,7 +92,7 @@ local function closes(line)
   if not opts.smart then return false end
   local t = line:match("^[ \t]*(.-)%s*$")
   if t:match("^[}%)%]]") then return true end
-  if rift.get_filetype() == "lua" then
+  if filetype() == "lua" then
     local word = t:match("^([%a_]+)")
     return word == "end" or word == "else" or word == "elseif" or word == "until"
   end
@@ -99,15 +102,17 @@ end
 -- Enter in Insert mode ------------------------------------------------------
 
 function M.newline()
-  if rift.buf_kind() ~= "file" then
-    rift.insert("\n")
+  local buf = rift.buf()
+  if buf:info().kind ~= "file" then
+    type_text("\n")
     return
   end
-  local row, col = rift.get_cursor()
-  local line = rift.get_lines(row, row)[1] or ""
-  -- The cursor column counts characters; cut the line in bytes.
-  local cut = utf8.offset(line, col + 1) or (#line + 1)
-  local before, after = line:sub(1, cut - 1), line:sub(cut)
+  local win = rift.win()
+  local cur = win:cursor()
+  local row = cur.row
+  local line = buf:line(row)
+  -- Columns are bytes.
+  local before, after = line:sub(1, cur.col), line:sub(cur.col + 1)
   local indent = line:match("^[ \t]*")
 
   -- Like Vim's autoindent: whitespace right after the cursor doesn't move
@@ -116,36 +121,40 @@ function M.newline()
   local lead = after:match("^[ \t]*")
   local rest = after:sub(#lead + 1)
   local trail = before:match("[ \t]*$")
-  if #lead > 0 then rift.delete_forward(#lead) end
-  if #trail > 0 then rift.delete_before(#trail) end
+  local kept = before:sub(1, #before - #trail)
 
+  -- Replace the whitespace around the cursor with the line break and the
+  -- new indentation, then put the cursor where typing goes on.
+  local text, at
   if not opens(before) then
-    rift.insert("\n" .. indent)
-    return
-  end
-
-  local inner = indent .. unit(indent)
-  local opener = before:gsub("%s+$", ""):sub(-1)
-  if CLOSER[opener] and rest:sub(1, 1) == CLOSER[opener] then
-    -- {|} -> {, an indented line for the cursor, then } on its own line.
-    rift.insert("\n" .. inner .. "\n" .. indent)
-    rift.set_cursor(row + 1, chars(inner))
+    text = "\n" .. indent
+    at = { row = row + 1, col = #indent }
   else
-    rift.insert("\n" .. inner)
+    local inner = indent .. unit(indent)
+    local opener = before:gsub("%s+$", ""):sub(-1)
+    if CLOSER[opener] and rest:sub(1, 1) == CLOSER[opener] then
+      -- {|} -> {, an indented line for the cursor, then } on its own line.
+      text = "\n" .. inner .. "\n" .. indent
+    else
+      text = "\n" .. inner
+    end
+    at = { row = row + 1, col = #inner }
   end
+  buf:set_text({ start = { row = row, col = #kept }, stop = { row = row, col = cur.col + #lead } }, text)
+  win:set_cursor(at)
 end
 
 -- o / O ---------------------------------------------------------------------
 
 local function open(action, deeper)
   local indent = ""
-  if rift.buf_kind() == "file" then
+  if rift.buf():info().kind == "file" then
     local line = current_line()
     indent = line:match("^[ \t]*")
     if deeper(line) then indent = indent .. unit(indent) end
   end
-  rift.exec_action(action)
-  if indent ~= "" then rift.insert(indent) end
+  rift.action.run(action)
+  if indent ~= "" then type_text(indent) end
 end
 
 function M.open_below() open("mode:open_line_below", opens) end
@@ -157,42 +166,32 @@ function M.insert_nonblank()
   -- Visual mode falls back to Normal-mode keys, so its `I` lands here too.
   -- rift's own `I` inserts on every selected line there: leave it to rift,
   -- along with special buffers (terminal, explorer, ...).
-  local kind = rift.buf_kind()
-  if rift.get_mode() ~= "normal" or (kind ~= "file" and kind ~= "scratch") then
-    rift.exec_action("mode:insert_line_start")
+  local kind = rift.buf():info().kind
+  if rift.mode.get() ~= "normal" or (kind ~= "file" and kind ~= "scratch") then
+    rift.action.run("mode:insert_line_start")
     return
   end
-  local row = rift.get_cursor()
-  local line = rift.get_lines(row, row)[1] or ""
-  rift.set_cursor(row, #line:match("^%s*")) -- %s is ASCII: bytes == chars
-  rift.exec_action("mode:insert")
+  local win = rift.win()
+  local row = win:cursor().row
+  win:set_cursor({ row = row, col = #current_line():match("^%s*") })
+  rift.action.run("mode:insert")
 end
 
 -----------------------------------------------------------------------------
 
-function M.setup(user)
-  for k, v in pairs(user or {}) do opts[k] = v end
-  rift.register_command("NewlineIndent", M.newline,
-    "Insert mode Enter: split the line, keeping its indentation")
-  rift.register_command("OpenLineBelow", M.open_below,
-    "Open a line below, keeping the current line's indentation")
-  rift.register_command("OpenLineAbove", M.open_above,
-    "Open a line above, keeping the current line's indentation")
-  rift.register_command("InsertNonblank", M.insert_nonblank,
-    "Insert before the first non-blank character of the line")
-  if opts.enter then map("i", "<CR>", "NewlineIndent") end
+function M.setup(o)
+  opts = o
+  if opts.enter then
+    rift.map.set("i", "<CR>", M.newline, { desc = "Split the line, keeping its indentation" })
+  end
   if opts.o then
-    map("n", "o", "OpenLineBelow")
-    map("n", "O", "OpenLineAbove")
+    rift.map.set("n", "o", M.open_below, { desc = "Open a line below, keeping the indentation" })
+    rift.map.set("n", "O", M.open_above, { desc = "Open a line above, keeping the indentation" })
   end
   if opts.I then
-    map("n", "I", "InsertNonblank")
-    rift.map("n", "gI", "mode:insert_line_start")
+    rift.map.set("n", "I", M.insert_nonblank, { desc = "Insert before the first non-blank character" })
+    rift.map.set("n", "gI", "mode:insert_line_start", { desc = "Insert at column 0" })
   end
 end
-
--- Dropped straight into rift's plugins directory rather than require()d
--- from a config: set up with the defaults.
-if not MODULE then M.setup() end
 
 return M
