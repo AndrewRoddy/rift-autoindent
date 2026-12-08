@@ -7,6 +7,7 @@ indentation.
 | Key | Does |
 |---|---|
 | Enter (Insert) | Splits the line; the new line gets the current line's indentation, one level deeper after an opening bracket |
+| Backspace (Insert) | With only spaces before the cursor, deletes back to the previous indent level (column 6 to 4 with 4-space levels, like Neovim's `softtabstop`); anywhere else, one character |
 | `o` | Opens a line below, indented the same way |
 | `O` | Opens a line above with the current line's indentation, one level deeper when the current line closes a block (`}`, Lua `end`) |
 | `I` | Inserts before the first non-blank character (at the end of a line that is only whitespace) |
@@ -32,6 +33,8 @@ indentation.
   whitespace (pressing Enter twice leaves an empty line, not one full of
   spaces), and whitespace right after the cursor doesn't move down with the
   text.
+- Backspace uses the same level as Enter. Tab-indented lines delete one
+  tab at a time, as before.
 - `u` undoes Enter, `o` or `O` in one step with the rest of the insert.
 - In non-file buffers (terminal, explorer, ...) the keys do what rift's do.
 - `I` in Visual mode is left to rift, which inserts on every selected line.
@@ -54,6 +57,7 @@ are the commands behind the keys.
 ```lua
 require("rift-autoindent").setup({
   enter = true,   -- map Enter in Insert mode
+  backspace = true, -- map Backspace in Insert mode (delete back to the previous indent level)
   o = true,       -- map `o` and `O`
   I = true,       -- map `I` and `gI`
   smart = true,   -- one level deeper after an opening bracket; false = keep indent only

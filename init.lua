@@ -11,6 +11,8 @@
 --                   deeper after an opening bracket.
 --   O (Normal)      opens a line above with the same indentation, one level
 --                   deeper when the current line closes a block (`}`, `end`).
+--   Backspace       with only spaces before the cursor, deletes back to the
+--   (Insert)        previous indent level instead of one space.
 --   I (Normal)      inserts before the first non-blank character.
 --   gI (Normal)     inserts at column 0 (rift's old `I`).
 --
@@ -23,10 +25,11 @@
 -- one undo step.
 local M = {
   name = "rift-autoindent",
-  version = "0.2.0",
+  version = "0.3.0",
   api_level = 1,
   options = {
     enter = { type = "boolean", default = true, desc = "Map Enter in Insert mode" },
+    backspace = { type = "boolean", default = true, desc = "Map Backspace in Insert mode to delete back to the previous indent level" },
     o = { type = "boolean", default = true, desc = "Map `o` and `O`" },
     I = { type = "boolean", default = true, desc = "Map `I` and `gI`" },
     smart = { type = "boolean", default = true, desc = "One level deeper after an opening bracket" },
@@ -144,6 +147,27 @@ function M.newline()
   win:set_cursor(at)
 end
 
+-- Backspace in Insert mode --------------------------------------------------
+
+-- Like Neovim's softtabstop: when only spaces are before the cursor, delete
+-- back to the previous indent level (column 6 -> 4 with 4-space levels).
+-- Anywhere else, one character as usual.
+function M.backspace()
+  local buf = rift.buf()
+  local n = 1
+  if buf:info().kind == "file" then
+    local cur = rift.win():cursor()
+    local before = buf:line(cur.row):sub(1, cur.col)
+    if #before > 0 and not before:find("[^ ]") then
+      local u = unit(before)
+      local step = u == "\t" and (buf:opt("tabwidth") or 4) or #u
+      n = (#before - 1) % step + 1
+    end
+  end
+  -- Each delete_back joins the Insert-mode undo step like a typed Backspace.
+  for _ = 1, n do rift.action.run("editor:delete_back") end
+end
+
 -- o / O ---------------------------------------------------------------------
 
 local function open(action, deeper)
@@ -183,6 +207,9 @@ function M.setup(o)
   opts = o
   if opts.enter then
     rift.map.set("i", "<CR>", M.newline, { desc = "Split the line, keeping its indentation" })
+  end
+  if opts.backspace then
+    rift.map.set("i", "<BS>", M.backspace, { desc = "Delete back to the previous indent level" })
   end
   if opts.o then
     rift.map.set("n", "o", M.open_below, { desc = "Open a line below, keeping the indentation" })
